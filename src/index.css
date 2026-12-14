@@ -195,3 +195,104 @@ button:focus-visible {
 .volume-btn:active {
   transform: scale(0.95);
 }
+
+/* メニューの縦タイムライン表示 */
+.menu-preview {
+  margin-bottom: 20px;
+  padding: 15px 20px;
+}
+
+.menu-preview-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 10px;
+  font-weight: 500;
+}
+
+.menu-preview-total {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.menu-timeline,
+.menu-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.menu-block {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border-left: 4px solid;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.menu-block-duration {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+/* 「最後は入らない」などの補足 */
+.menu-block-note {
+  margin-left: 8px;
+  font-size: 0.7rem;
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
+/* 繰り返しのまとまり: 左の括弧線で範囲を示す */
+.menu-group {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-right: none;
+  border-radius: 8px 0 0 8px;
+  padding: 6px 0 6px 10px;
+}
+
+.menu-group-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding-right: 10px;
+  margin-bottom: 6px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+}
+
+.menu-preview-empty {
+  text-align: center;
+  opacity: 0.5;
+  padding: 6px;
+}
+
+/* タイマー画面のパネル */
+.timer-panel {
+  text-align: center;
+  width: 100%;
+  padding: 40px 20px;
+}
+
+/* ポップアウト（Document PiP）のウィンドウ */
+.pip-body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+
+.pip-body .timer-panel {
+  padding: 20px 15px;
+}
+
+.pip-body .progress-container {
+  margin: 10px 0 20px;
+}

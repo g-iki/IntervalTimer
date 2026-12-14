@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import './index.css';
 
 const DEFAULT_SETTINGS = {
@@ -115,6 +116,123 @@ const VolumeControl = ({ value, onChange }) => {
   );
 };
 
+// 長さの表示（例: 20s, 1m, 1m30s）
+const formatDuration = (seconds) => {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  return [h && `${h}h`, m && `${m}m`, s && `${s}s`].filter(Boolean).join('') || '0s';
+};
+
+// タイムラインの 1 ブロック
+const MenuBlock = ({ phase, sec, note }) => (
+  <div className="menu-block" style={{ borderLeftColor: PHASE_COLORS[phase], background: `${PHASE_COLORS[phase]}33` }}>
+    <span>
+      {PHASE_NAMES[phase]}
+      {note && <span className="menu-block-note">{note}</span>}
+    </span>
+    <span className="menu-block-duration">{formatDuration(sec)}</span>
+  </div>
+);
+
+// 繰り返しのまとまり（左の括弧線と「× 回数」の見出し）
+const MenuGroup = ({ count, unit, sec, children }) => (
+  <div className="menu-group">
+    <div className="menu-group-header">
+      <span>× {count} {unit}</span>
+      <span className="menu-block-duration">{formatDuration(sec)}</span>
+    </div>
+    <div className="menu-group-body">{children}</div>
+  </div>
+);
+
+// メニューを縦のタイムラインで表示する。ラウンド・セットの繰り返しは 1 つにまとめる
+// （流れは handlePhaseTransition と同じ。Rest は各セットの最後のラウンドの後、Set Rest は最後のセットの後には入らない）
+const MenuPreview = ({ settings: s }) => {
+  const rounds = Math.max(1, s.rounds);
+  const sets = Math.max(1, s.sets);
+  const hasRest = s.rest > 0 && rounds > 1;
+  const hasSetRest = s.setRest > 0 && sets > 1;
+  const setSec = rounds * s.workout + (hasRest ? (rounds - 1) * s.rest : 0);
+  const setsSec = sets * setSec + (hasSetRest ? (sets - 1) * s.setRest : 0);
+  const total = s.warmup + setsSec + s.cooldown;
+
+  // 1 セット分の中身
+  const roundBody = (
+    <>
+      {s.workout > 0 && <MenuBlock phase={PHASES.WORKOUT} sec={s.workout} />}
+      {hasRest && <MenuBlock phase={PHASES.REST} sec={s.rest} note="not after last" />}
+    </>
+  );
+  const setBody = (
+    <>
+      {rounds > 1 ? <MenuGroup count={rounds} unit="Rounds" sec={setSec}>{roundBody}</MenuGroup> : roundBody}
+      {hasSetRest && <MenuBlock phase={PHASES.SET_REST} sec={s.setRest} note="not after last" />}
+    </>
+  );
+
+  return (
+    <div className="glass-panel menu-preview">
+      <div className="menu-preview-header">
+        <span>Menu</span>
+        <span className="menu-preview-total">Total {formatTime(total)}</span>
+      </div>
+      {total > 0 ? (
+        <div className="menu-timeline">
+          {s.warmup > 0 && <MenuBlock phase={PHASES.WARMUP} sec={s.warmup} />}
+          {setSec > 0 && (sets > 1 ? <MenuGroup count={sets} unit="Sets" sec={setsSec}>{setBody}</MenuGroup> : setBody)}
+          {s.cooldown > 0 && <MenuBlock phase={PHASES.COOLDOWN} sec={s.cooldown} />}
+        </div>
+      ) : (
+        <div className="menu-preview-empty">No phases</div>
+      )}
+    </div>
+  );
+};
+
+// 残り時間の円形プログレス（App の外で定義し、描画ごとに作り直されないようにする）
+const ProgressCircle = ({ timeLeft, totalTime, color }) => {
+  const radius = 140;
+  const stroke = 12;
+  const normalizedRadius = radius - stroke * 2;
+  const circumference = normalizedRadius * 2 * Math.PI;
+  const strokeDashoffset = totalTime > 0 ? circumference - (timeLeft / totalTime) * circumference : 0;
+
+  return (
+    <div className="progress-container">
+      <svg
+        height={radius * 2}
+        width={radius * 2}
+        className="progress-svg"
+      >
+        <circle
+          stroke="rgba(255, 255, 255, 0.1)"
+          fill="transparent"
+          strokeWidth={stroke}
+          r={normalizedRadius}
+          cx={radius}
+          cy={radius}
+        />
+        <circle
+          stroke={color}
+          fill="transparent"
+          strokeDasharray={circumference + ' ' + circumference}
+          style={{ strokeDashoffset, transition: 'stroke-dashoffset 0.5s linear, stroke 0.3s ease' }}
+          strokeWidth={stroke}
+          strokeLinecap="round"
+          r={normalizedRadius}
+          cx={radius}
+          cy={radius}
+        />
+      </svg>
+      <div className="progress-content">
+        <div className="timer-display">
+          {formatTime(timeLeft)}
+        </div>
+      </div>
+    </div>
+  );
+};
 
 function App() {
   const [settings, setSettings] = useState(() => {
@@ -143,14 +261,16 @@ function App() {
   const [currentSet, setCurrentSet] = useState(1);
   const [isRunning, setIsRunning] = useState(false);
   
-  const timerRef = useRef(null);
   const workerRef = useRef(null);
-  const startTimeRef = useRef(null);
-  const baseTimeRef = useRef(null);
+  // 実行中は現在のフェーズが終わる時刻（ms）。一時停止中は null
+  const endAtRef = useRef(null);
+  // 一時停止中の残り時間（ms）。1 秒未満の端数も保持して再開時に引き継ぐ
+  const remainingMsRef = useRef(0);
   const audioContext = useRef(null);
   const wakeLock = useRef(null);
-  const pipWindowRef = useRef(null);
-  const [isPipActive, setIsPipActive] = useState(false);
+  // ポップアウト（Document PiP）のウィンドウ。開いている間はタイマー表示をポータルで描画する
+  const [pipWindow, setPipWindow] = useState(null);
+  const isPipActive = pipWindow !== null;
 
   // Initialize Web Worker for background timing
   useEffect(() => {
@@ -178,25 +298,20 @@ function App() {
     };
   }, []);
 
-  // Sync timer when coming back to the tab
+  // 終了時刻から残り秒数を計算して反映する（同じ値なら React が再描画を省く）
+  const syncTime = () => {
+    if (endAtRef.current === null) return;
+    setTimeLeft(Math.max(0, Math.ceil((endAtRef.current - Date.now()) / 1000)));
+  };
+
+  // タブに戻ったときにすぐ表示を合わせる
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && isRunning && startTimeRef.current !== null) {
-        syncTime();
-      }
+      if (document.visibilityState === 'visible') syncTime();
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [isRunning]);
-
-  const syncTime = () => {
-    if (!startTimeRef.current) return;
-    const elapsed = Math.floor((Date.now() - startTimeRef.current) / 1000);
-    const newTimeLeft = Math.max(0, baseTimeRef.current - elapsed);
-    if (newTimeLeft !== timeLeft) {
-      setTimeLeft(newTimeLeft);
-    }
-  };
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('intervalTimerSettings', JSON.stringify(settings));
@@ -266,36 +381,22 @@ function App() {
   const playFinished = () => playSound(440, 0.8, 'square');
 
   // Timer tick logic using Web Worker for background stability
+  // 0 秒のフェーズが続いてもラウンド・セットの変化で次へ進めるよう、それらも依存に含める
   useEffect(() => {
     if (isRunning && timeLeft > 0) {
-      if (startTimeRef.current === null) {
-        startTimeRef.current = Date.now();
-        baseTimeRef.current = timeLeft;
-      }
-
-      const handleTick = () => {
-        const elapsed = Math.floor((Date.now() - startTimeRef.current) / 1000);
-        const calculatedTimeLeft = Math.max(0, baseTimeRef.current - elapsed);
-        
-        if (calculatedTimeLeft !== timeLeft) {
-          setTimeLeft(calculatedTimeLeft);
-        }
-      };
-
-      workerRef.current.onmessage = handleTick;
+      workerRef.current.onmessage = syncTime;
       workerRef.current.postMessage('start');
     } else if (isRunning && timeLeft === 0) {
       workerRef.current.postMessage('stop');
       handlePhaseTransition();
     } else {
       workerRef.current.postMessage('stop');
-      startTimeRef.current = null;
     }
 
     return () => {
       if (workerRef.current) workerRef.current.postMessage('stop');
     };
-  }, [isRunning, timeLeft, status]);
+  }, [isRunning, timeLeft, status, currentRound, currentSet]);
 
   // Handle countdown sounds
   useEffect(() => {
@@ -341,8 +442,8 @@ function App() {
     setStatus(phase);
     setTimeLeft(time);
     setTotalTime(time);
-    startTimeRef.current = Date.now();
-    baseTimeRef.current = time;
+    remainingMsRef.current = time * 1000;
+    endAtRef.current = Date.now() + time * 1000;
   };
 
   const startWorkout = () => {
@@ -383,26 +484,35 @@ function App() {
   const finishTotal = () => {
     setIsRunning(false);
     setStatus(PHASES.FINISHED);
-    playFinished();
+    endAtRef.current = null;
+    // 終了音は最後のフェーズが 0 秒になった時点で鳴っているので、ここでは鳴らさない
     if (wakeLock.current) wakeLock.current.release();
   };
 
   const handleStart = () => {
     initAudio();
     requestWakeLock();
-    
-    if (status === PHASES.IDLE || status === PHASES.FINISHED) {
-      setCurrentRound(1);
-      setCurrentSet(1);
-      if (settings.warmup > 0) {
-        startPhase(PHASES.WARMUP, settings.warmup);
-      } else {
-        startWorkout();
-      }
+    setCurrentRound(1);
+    setCurrentSet(1);
+    if (settings.warmup > 0) {
+      startPhase(PHASES.WARMUP, settings.warmup);
+    } else {
+      startWorkout();
     }
     setIsRunning(true);
-    startTimeRef.current = Date.now();
-    baseTimeRef.current = (status === PHASES.IDLE || status === PHASES.FINISHED) ? (settings.warmup > 0 ? settings.warmup : settings.workout) : timeLeft;
+  };
+
+  // 一時停止は残り時間を ms 単位で保存し、再開時にそこから終了時刻を計算し直す
+  const togglePause = () => {
+    if (isRunning) {
+      remainingMsRef.current = Math.max(0, endAtRef.current - Date.now());
+      endAtRef.current = null;
+      setIsRunning(false);
+    } else {
+      initAudio();
+      endAtRef.current = Date.now() + remainingMsRef.current;
+      setIsRunning(true);
+    }
   };
 
   const handleReset = () => {
@@ -411,7 +521,7 @@ function App() {
     setTimeLeft(0);
     setCurrentRound(1);
     setCurrentSet(1);
-    startTimeRef.current = null;
+    endAtRef.current = null;
     if (wakeLock.current) wakeLock.current.release();
   };
 
@@ -441,115 +551,57 @@ function App() {
     }
   };
 
+  // タイマー画面を離れたら（リセット・完了）ポップアウトも閉じる
+  useEffect(() => {
+    if (pipWindow && (status === PHASES.IDLE || status === PHASES.FINISHED)) {
+      pipWindow.close();
+    }
+  }, [status, pipWindow]);
+
   const togglePip = async () => {
     if (!window.documentPictureInPicture) {
       alert('Your browser does not support Document Picture-in-Picture.');
       return;
     }
 
-    if (isPipActive) {
-      pipWindowRef.current.close();
+    if (pipWindow) {
+      pipWindow.close();
       return;
     }
 
     try {
-      const pipWindow = await window.documentPictureInPicture.requestWindow({
+      const win = await window.documentPictureInPicture.requestWindow({
         width: 400,
-        height: 550,
+        height: 560,
       });
 
-      pipWindowRef.current = pipWindow;
-      setIsPipActive(true);
-
-      // Copy styles
+      // スタイルをコピーする
       [...document.styleSheets].forEach((styleSheet) => {
         try {
           if (styleSheet.cssRules) {
-            const newStyle = pipWindow.document.createElement('style');
+            const newStyle = win.document.createElement('style');
             [...styleSheet.cssRules].forEach((rule) => {
-              newStyle.appendChild(pipWindow.document.createTextNode(rule.cssText));
+              newStyle.appendChild(win.document.createTextNode(rule.cssText));
             });
-            pipWindow.document.head.appendChild(newStyle);
+            win.document.head.appendChild(newStyle);
           } else if (styleSheet.href) {
-            const newLink = pipWindow.document.createElement('link');
+            const newLink = win.document.createElement('link');
             newLink.rel = 'stylesheet';
             newLink.href = styleSheet.href;
-            pipWindow.document.head.appendChild(newLink);
+            win.document.head.appendChild(newLink);
           }
         } catch (e) {
           console.error('Error copying styles to PiP window:', e);
         }
       });
+      win.document.body.classList.add('pip-body');
 
-      // Move timer content
-      const container = document.getElementById('timer-container');
-      if (container) {
-        pipWindow.document.body.appendChild(container);
-
-        // Ensure body has background in PiP
-        pipWindow.document.body.style.background = 'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)';
-        pipWindow.document.body.style.margin = '0';
-        pipWindow.document.body.style.display = 'flex';
-        pipWindow.document.body.style.alignItems = 'center';
-        pipWindow.document.body.style.justifyContent = 'center';
-        pipWindow.document.body.style.minHeight = '100vh';
-      }
-
-      pipWindow.addEventListener('unload', () => {
-        setIsPipActive(false);
-        pipWindowRef.current = null;
-        // Move content back
-        const appRoot = document.getElementById('pip-placeholder');
-        if (appRoot && container) {
-          appRoot.appendChild(container);
-        }
-      });
+      // 閉じられたらメイン画面に表示を戻す
+      win.addEventListener('pagehide', () => setPipWindow(null));
+      setPipWindow(win);
     } catch (err) {
       console.error('Failed to enter PiP:', err);
     }
-  };
-  
-  const ProgressCircle = ({ timeLeft, totalTime, color }) => {
-    const radius = 140;
-    const stroke = 12;
-    const normalizedRadius = radius - stroke * 2;
-    const circumference = normalizedRadius * 2 * Math.PI;
-    const strokeDashoffset = totalTime > 0 ? circumference - (timeLeft / totalTime) * circumference : 0;
-
-    return (
-      <div className="progress-container">
-        <svg
-          height={radius * 2}
-          width={radius * 2}
-          className="progress-svg"
-        >
-          <circle
-            stroke="rgba(255, 255, 255, 0.1)"
-            fill="transparent"
-            strokeWidth={stroke}
-            r={normalizedRadius}
-            cx={radius}
-            cy={radius}
-          />
-          <circle
-            stroke={color}
-            fill="transparent"
-            strokeDasharray={circumference + ' ' + circumference}
-            style={{ strokeDashoffset, transition: 'stroke-dashoffset 0.5s linear, stroke 0.3s ease' }}
-            strokeWidth={stroke}
-            strokeLinecap="round"
-            r={normalizedRadius}
-            cx={radius}
-            cy={radius}
-          />
-        </svg>
-        <div className="progress-content">
-          <div className="timer-display">
-            {formatTime(timeLeft)}
-          </div>
-        </div>
-      </div>
-    );
   };
 
   const renderSetting = (key, label, step = 5) => (
@@ -591,8 +643,10 @@ function App() {
           </div>
         </div>
 
-        <button 
-          onClick={handleStart} 
+        <MenuPreview settings={settings} />
+
+        <button
+          onClick={handleStart}
           style={{ width: '100%', fontSize: '1.2rem', padding: '15px', background: 'linear-gradient(to right, #e94560, #ff6b6b)' }}
         >
           {status === PHASES.FINISHED ? 'Restart' : 'Start Workout'}
@@ -654,66 +708,79 @@ function App() {
     );
   }
 
-  return (
-    <div className="container" id="pip-placeholder" style={{ justifyContent: 'center' }}>
-      <div id="timer-container" style={{ width: '100%' }}>
-        <div className="glass-panel" style={{ textAlign: 'center', width: '100%', padding: '40px 20px', borderTop: `5px solid ${PHASE_COLORS[status]}` }}>
-          <h2 style={{ fontSize: '1.5rem', textTransform: 'uppercase', letterSpacing: '2px', color: PHASE_COLORS[status], marginBottom: '20px' }}>
-            {PHASE_NAMES[status]}
-          </h2>
-          
-          <ProgressCircle 
-            timeLeft={timeLeft} 
-            totalTime={totalTime} 
-            color={PHASE_COLORS[status]} 
-          />
+  // タイマー表示。ポップアウト中はポップアウトのウィンドウにポータルで描画する
+  const timerPanel = (
+    <div className="glass-panel timer-panel" style={{ borderTop: `5px solid ${PHASE_COLORS[status]}` }}>
+      <h2 style={{ fontSize: '1.5rem', textTransform: 'uppercase', letterSpacing: '2px', color: PHASE_COLORS[status], marginBottom: '20px' }}>
+        {PHASE_NAMES[status]}
+      </h2>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '20px' }}>
-            <div>
-              <div style={{ fontSize: '0.8rem', opacity: 0.7 }}>ROUND</div>
-              <div style={{ fontSize: '1.5rem', fontWeight: 'bold' }}>{currentRound} / {settings.rounds}</div>
-            </div>
-            <div>
-              <div style={{ fontSize: '0.8rem', opacity: 0.7 }}>SET</div>
-              <div style={{ fontSize: '1.5rem', fontWeight: 'bold' }}>{currentSet} / {settings.sets}</div>
-            </div>
-          </div>
+      <ProgressCircle
+        timeLeft={timeLeft}
+        totalTime={totalTime}
+        color={PHASE_COLORS[status]}
+      />
 
-          {!isPipActive && (
-            <div style={{ marginBottom: '30px' }}>
-              <div style={{ fontSize: '0.8rem', opacity: 0.7, marginBottom: '10px' }}>VOLUME</div>
-              <VolumeControl 
-                value={settings.volume} 
-                onChange={(v) => {
-                  updateSetting('volume', v);
-                  initAudio();
-                  setTimeout(() => playTick(), 50);
-                }} 
-              />
-            </div>
-          )}
-
-          {!isPipActive && (
-            <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
-              <button onClick={() => setIsRunning(!isRunning)} style={{ flex: 1, minWidth: '100px', backgroundColor: isRunning ? '#e74c3c' : '#2ecc71' }}>
-                {isRunning ? 'Pause' : 'Resume'}
-              </button>
-              <button onClick={handleReset} style={{ flex: 1, minWidth: '100px', backgroundColor: '#7f8c8d' }}>
-                Reset
-              </button>
-              {window.documentPictureInPicture && (
-                <button 
-                  onClick={togglePip} 
-                  style={{ flex: '1 1 100%', marginTop: '10px', backgroundColor: '#34495e', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
-                >
-                  <span>Pop-out Timer</span>
-                  <span style={{ fontSize: '0.8rem' }}>📺</span>
-                </button>
-              )}
-            </div>
-          )}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '20px' }}>
+        <div>
+          <div style={{ fontSize: '0.8rem', opacity: 0.7 }}>ROUND</div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 'bold' }}>{currentRound} / {settings.rounds}</div>
+        </div>
+        <div>
+          <div style={{ fontSize: '0.8rem', opacity: 0.7 }}>SET</div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 'bold' }}>{currentSet} / {settings.sets}</div>
         </div>
       </div>
+
+      {!isPipActive && (
+        <div style={{ marginBottom: '30px' }}>
+          <div style={{ fontSize: '0.8rem', opacity: 0.7, marginBottom: '10px' }}>VOLUME</div>
+          <VolumeControl
+            value={settings.volume}
+            onChange={(v) => {
+              updateSetting('volume', v);
+              initAudio();
+              setTimeout(() => playTick(), 50);
+            }}
+          />
+        </div>
+      )}
+
+      {/* 一時停止・リセットはポップアウト内でも操作できる */}
+      <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+        <button onClick={togglePause} style={{ flex: 1, minWidth: '100px', backgroundColor: isRunning ? '#e74c3c' : '#2ecc71' }}>
+          {isRunning ? 'Pause' : 'Resume'}
+        </button>
+        <button onClick={handleReset} style={{ flex: 1, minWidth: '100px', backgroundColor: '#7f8c8d' }}>
+          Reset
+        </button>
+        {!isPipActive && window.documentPictureInPicture && (
+          <button
+            onClick={togglePip}
+            style={{ flex: '1 1 100%', marginTop: '10px', backgroundColor: '#34495e', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+          >
+            <span>Pop-out Timer</span>
+            <span style={{ fontSize: '0.8rem' }}>📺</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="container" style={{ justifyContent: 'center' }}>
+      {isPipActive ? (
+        <>
+          {createPortal(timerPanel, pipWindow.document.body)}
+          <div className="glass-panel" style={{ textAlign: 'center' }}>
+            <div style={{ marginBottom: '15px', color: PHASE_COLORS[status], fontWeight: 700 }}>
+              {PHASE_NAMES[status]} · {formatTime(timeLeft)}
+            </div>
+            <div style={{ opacity: 0.7, marginBottom: '15px' }}>The timer is shown in the pop-out window.</div>
+            <button onClick={togglePip} style={{ backgroundColor: '#34495e' }}>Return Timer Here</button>
+          </div>
+        </>
+      ) : timerPanel}
     </div>
   );
 }
